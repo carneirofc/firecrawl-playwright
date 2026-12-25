@@ -82,7 +82,8 @@ curl -s localhost:3000/scrape -H 'content-type: application/json' \
   -d '{"url":"https://httpbin.org/headers"}'
 ```
 
-CI (`.github/workflows/image.yml`) type-checks, runs the unit tests and
+CI (`.github/workflows/image.yml`) runs the comment check (`pnpm lint`: code
+carries no comments), type-checks, runs the unit tests and
 hadolint, then pushes `latest` and `sha-<short>` to GHCR on every push to
 `main`. Pin the digest, not the tag.
 
