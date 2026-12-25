@@ -7,6 +7,7 @@
     "start": "node dist/api.js",
     "build": "tsc",
     "dev": "tsx api.ts",
+    "lint": "node scripts/check-comments.mjs",
     "test": "node --import tsx --test --test-force-exit helpers/*.spec.ts"
   },
   "keywords": [],
