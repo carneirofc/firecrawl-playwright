@@ -209,6 +209,7 @@ const initializeBrowser = async () => {
     headless: HEADLESS,
     args: [
       '--no-sandbox',
+      '--webrtc-ip-handling-policy=disable_non_proxied_udp',
       '--disable-dev-shm-usage',
       '--no-first-run',
       '--enable-unsafe-swiftshader',

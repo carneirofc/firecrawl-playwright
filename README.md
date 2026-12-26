@@ -71,7 +71,7 @@ Runs as uid 1000 with every capability dropped. Chrome needs `--no-sandbox`
 - **Private addresses are refused** for navigations, redirects, subresources,
   frames, workers and WebSockets: every browser connection goes through a local
   proxy that resolves the host once, checks it and connects to the checked
-  address. `ALLOW_LOCAL_WEBHOOKS=true`
+  address. WebRTC may not use UDP outside the proxy. `ALLOW_LOCAL_WEBHOOKS=true`
   is the opt-in to scrape private hosts, and it opens all of them, including
   cloud metadata addresses.
 - **With an exit proxy** the exit resolves the host again, so it must refuse

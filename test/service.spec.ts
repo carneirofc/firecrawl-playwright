@@ -1,6 +1,7 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { IncomingHttpHeaders } from 'node:http';
+import os from 'node:os';
 import {
   startFakeInternet,
   startInternalCanary,
@@ -10,6 +11,10 @@ import {
 } from './service_harness';
 
 type SeenRequest = { url: string; headers: IncomingHttpHeaders };
+
+const externalIpv4 = Object.values(os.networkInterfaces())
+  .flat()
+  .find((address) => address?.family === 'IPv4' && !address.internal)?.address;
 
 let internet: Awaited<ReturnType<typeof startFakeInternet>>;
 let canary: Awaited<ReturnType<typeof startInternalCanary>>;
@@ -27,6 +32,17 @@ const pages: Record<string, () => string> = {
         new WebSocket('ws://' + host + ':${canary.port}/');
       const source = "fetch('http://127.0.0.1:${canary.port}/', { mode: 'no-cors' })";
       new Worker(URL.createObjectURL(new Blob([source])));
+    </script>`,
+  '/webrtc': () => `
+    <script>
+      const server = '${externalIpv4}:${canary.port}';
+      const peer = new RTCPeerConnection({ iceServers: [
+        { urls: 'stun:' + server },
+        { urls: 'turn:' + server + '?transport=udp', username: 'u', credential: 'c' },
+        { urls: 'turn:' + server + '?transport=tcp', username: 'u', credential: 'c' },
+      ] });
+      peer.createDataChannel('probe');
+      peer.createOffer().then((offer) => peer.setLocalDescription(offer));
     </script>`,
   '/third-party': () => `
     <img src="${THIRD_PARTY_SITE}/pixel"><img src="${TARGET_SITE}/own">`,
@@ -87,6 +103,19 @@ test('no page can reach an internal address over HTTP or WebSocket', async () =>
   });
   assert.equal(canary.tcpConnections(), 0);
 });
+
+test(
+  'WebRTC does not bypass the proxy',
+  { skip: externalIpv4 ? false : 'needs a non-loopback interface' },
+  async () => {
+    await service.scrape({
+      url: `${TARGET_SITE}/webrtc`,
+      wait_after_load: 3000,
+    });
+    assert.equal(canary.udpPackets(), 0);
+    assert.equal(canary.tcpConnections(), 0);
+  },
+);
 
 test('caller credentials go to the target site only', async () => {
   seen = [];
