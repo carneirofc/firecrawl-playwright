@@ -53,13 +53,36 @@ Upstream variables keep their meaning (`PORT`, `MAX_CONCURRENT_PAGES`,
 | `HOST_MIN_INTERVAL_MS` | `0` (off) | Minimum gap between navigations to one host (`www.` folded) |
 | `HOST_JITTER_MS` | `0` | Random extra gap, 0..N ms |
 | `HOST_MAX_WAIT_MS` | `10000` | Cap on one pacing wait, so it never eats the scrape timeout |
+| `MAX_QUEUED_SCRAPES` | `100` | Scrapes that may wait for a free page; more get 503 |
+| `MAX_SCRAPE_DURATION_MS` | `300000` | Upper limit for `timeout`, `wait_after_load` and one whole scrape. `timeout: 0` means this limit |
+| `BROWSER_SANDBOX` | `false` | `true` turns on Chrome's own sandbox. Needs a container that allows unprivileged user namespaces, which the default seccomp profile usually blocks; Chrome does not start without them |
 
 `GET /health` reports `headless` and each exit's health. It stays 200 while
 the exits are down (the browser is fine; restarting it would not help), and
 `/scrape` answers 503 instead.
 
-Runs as uid 1000 with every capability dropped. Chrome needs `--no-sandbox`
-(no user namespaces in a pod), as upstream.
+Runs as uid 1000 with every capability dropped. Chrome runs with `--no-sandbox`
+by default (no user namespaces in a pod), as upstream; see `BROWSER_SANDBOX`.
+
+## Security
+
+- **No authentication**, as upstream: Firecrawl's API has no way to send a
+  credential. Whoever reaches the port can drive the browser, so publish it
+  only to the Firecrawl API.
+- **Private addresses are refused** for navigations, redirects, subresources,
+  frames, workers and WebSockets: every browser connection goes through a local
+  proxy that resolves the host once, checks it and connects to the checked
+  address. WebRTC may not use UDP outside the proxy. `ALLOW_LOCAL_WEBHOOKS=true`
+  is the opt-in to scrape private hosts, and it opens all of them, including
+  cloud metadata addresses.
+- **With an exit proxy** the exit resolves the host again, so it must refuse
+  private addresses itself. The check here cannot stop DNS rebinding there.
+- **Request headers** go to the target's site (its domain and subdomains).
+  Other hosts get only preferences such as `Accept` and `User-Agent`. The
+  exception is a redirect from the target to another site: the browser repeats
+  the headers there.
+- **Logs** hold header names but no values, and URLs without credentials or
+  query strings.
 
 ## Not covered
 
@@ -76,14 +99,18 @@ Runs as uid 1000 with every capability dropped. Chrome needs `--no-sandbox`
 ```bash
 corepack enable && corepack prepare pnpm@11.4.0 --activate
 pnpm install && pnpm run build && pnpm test
+pnpm run test:service
 podman build -t firecrawl-playwright:dev .
-podman run --rm -p 3000:3000 --cap-drop=all firecrawl-playwright:dev
+podman run --rm -p 127.0.0.1:3000:3000 --cap-drop=all firecrawl-playwright:dev
 curl -s localhost:3000/scrape -H 'content-type: application/json' \
   -d '{"url":"https://httpbin.org/headers"}'
 ```
 
+`pnpm run test:service` starts the service against a fake internet and needs
+Google Chrome.
+
 CI (`.github/workflows/image.yml`) runs the comment check (`pnpm lint`: code
-carries no comments), type-checks, runs the unit tests and
+carries no comments), type-checks, runs the unit tests, the service tests and
 hadolint, then pushes `latest` and `sha-<short>` to GHCR on every push to
 `main`. Pin the digest, not the tag.
 

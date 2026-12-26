@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-      - name: Comment check, type-check and unit tests (egress, pacer, ssrf)
+      - name: Comment check, type-check and tests (the service tests use the runner's Chrome)
         run: |
           corepack enable
           corepack prepare pnpm@11.4.0 --activate
@@ -33,6 +33,7 @@ jobs:
           pnpm run lint
           pnpm run build
           pnpm test
+          pnpm run test:service
 
   lint:
     runs-on: ubuntu-latest
