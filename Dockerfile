@@ -37,8 +37,6 @@ RUN pnpm run build && pnpm prune --prod
 
 COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-RUN chown -R node:node /usr/src/app
-
 ARG PORT=3000
 ENV PORT=${PORT}
 
