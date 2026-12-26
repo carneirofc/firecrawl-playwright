@@ -55,13 +55,14 @@ Upstream variables keep their meaning (`PORT`, `MAX_CONCURRENT_PAGES`,
 | `HOST_MAX_WAIT_MS` | `10000` | Cap on one pacing wait, so it never eats the scrape timeout |
 | `MAX_QUEUED_SCRAPES` | `100` | Scrapes that may wait for a free page; more get 503 |
 | `MAX_SCRAPE_DURATION_MS` | `300000` | Upper limit for `timeout`, `wait_after_load` and one whole scrape. `timeout: 0` means this limit |
+| `BROWSER_SANDBOX` | `false` | `true` turns on Chrome's own sandbox. Needs a container that allows unprivileged user namespaces, which the default seccomp profile usually blocks; Chrome does not start without them |
 
 `GET /health` reports `headless` and each exit's health. It stays 200 while
 the exits are down (the browser is fine; restarting it would not help), and
 `/scrape` answers 503 instead.
 
-Runs as uid 1000 with every capability dropped. Chrome needs `--no-sandbox`
-(no user namespaces in a pod), as upstream.
+Runs as uid 1000 with every capability dropped. Chrome runs with `--no-sandbox`
+by default (no user namespaces in a pod), as upstream; see `BROWSER_SANDBOX`.
 
 ## Security
 

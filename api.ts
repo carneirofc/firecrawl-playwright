@@ -88,6 +88,8 @@ const MAX_QUEUED_SCRAPES = envInt('MAX_QUEUED_SCRAPES', 100);
 const MAX_SCRAPE_DURATION_MS = envInt('MAX_SCRAPE_DURATION_MS', 0) || 300000;
 const CONTENT_READ_GRACE_MS = 5000;
 const CONTEXT_CLOSE_LIMIT_MS = 10000;
+const BROWSER_SANDBOX =
+  (process.env.BROWSER_SANDBOX || 'False').toUpperCase() === 'TRUE';
 
 class NoEgressError extends Error {
   constructor() {
@@ -200,15 +202,15 @@ let browser: Browser;
 const initializeBrowser = async () => {
   // Keep the flag list short: every unusual switch is something a
   // fingerprinting script can notice (--disable-gpu, for one, removes WebGL
-  // entirely). --no-sandbox: no user namespaces in the pod. /dev/shm is 64 MiB
+  // entirely). BROWSER_SANDBOX is off by default: no user namespaces in the pod. /dev/shm is 64 MiB
   // in a pod, hence --disable-dev-shm-usage. There is no GPU: without
   // --enable-unsafe-swiftshader Chrome refuses software WebGL, and a browser
   // with no WebGL at all stands out more than one rendering it in software.
   browser = await chromium.launch({
     channel: BROWSER_CHANNEL,
     headless: HEADLESS,
+    chromiumSandbox: BROWSER_SANDBOX,
     args: [
-      '--no-sandbox',
       '--webrtc-ip-handling-policy=disable_non_proxied_udp',
       '--disable-dev-shm-usage',
       '--no-first-run',
