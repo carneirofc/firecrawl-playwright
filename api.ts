@@ -1,4 +1,4 @@
-import express, { Request, Response } from 'express';
+import express, { NextFunction, Request, Response } from 'express';
 import {
   chromium,
   Browser,
@@ -18,12 +18,26 @@ import {
   startHealthChecks,
 } from './helpers/egress';
 import { HostPacer } from './helpers/pacer';
+import { loggableError, loggableUrl } from './helpers/log_safe';
+import {
+  InvalidScrapeRequestError,
+  parseScrapeRequest,
+  ScrapeRequest,
+} from './helpers/scrape_request';
+import { QueueFullError, Semaphore } from './helpers/semaphore';
+import {
+  cookieDomainOf,
+  siteOf,
+  targetOnlyHeaderNames,
+  withoutHeaders,
+} from './helpers/site';
 
 dotenv.config();
 
 const app = express();
 const port = process.env.PORT || 3003;
 
+app.disable('x-powered-by');
 app.use(express.json());
 
 const BLOCK_MEDIA =
@@ -63,16 +77,36 @@ const egressPool = new EgressPool(parseEgressConfig(process.env));
 const EGRESS_HEALTH_INTERVAL_MS = envInt('EGRESS_HEALTH_INTERVAL_MS', 15000);
 
 // Pacing: minimum gap between navigations to the same host.
+const HOST_MAX_WAIT_MS = envInt('HOST_MAX_WAIT_MS', 10000);
 const hostPacer = new HostPacer({
   minIntervalMs: envInt('HOST_MIN_INTERVAL_MS', 0),
   jitterMs: envInt('HOST_JITTER_MS', 0),
-  maxWaitMs: envInt('HOST_MAX_WAIT_MS', 10000),
+  maxWaitMs: HOST_MAX_WAIT_MS,
 });
+
+const MAX_QUEUED_SCRAPES = envInt('MAX_QUEUED_SCRAPES', 100);
+const MAX_SCRAPE_DURATION_MS = envInt('MAX_SCRAPE_DURATION_MS', 0) || 300000;
+const CONTENT_READ_GRACE_MS = 5000;
+const CONTEXT_CLOSE_LIMIT_MS = 10000;
 
 class NoEgressError extends Error {
   constructor() {
     super('No healthy egress proxy; refusing to connect directly');
     this.name = 'NoEgressError';
+  }
+}
+
+class ScrapeDeadlineError extends Error {
+  constructor() {
+    super('Scrape exceeded its time limit');
+    this.name = 'ScrapeDeadlineError';
+  }
+}
+
+class ClientDisconnectedError extends Error {
+  constructor() {
+    super('Client disconnected before the scrape finished');
+    this.name = 'ClientDisconnectedError';
   }
 }
 
@@ -143,45 +177,7 @@ const pickEgress = (
 type ContextSecurityState = {
   blockedNavigationRequestUrl: string | null;
 };
-class Semaphore {
-  private permits: number;
-  private queue: (() => void)[] = [];
-
-  constructor(permits: number) {
-    this.permits = permits;
-  }
-
-  async acquire(): Promise<void> {
-    if (this.permits > 0) {
-      this.permits--;
-      return Promise.resolve();
-    }
-
-    return new Promise<void>((resolve) => {
-      this.queue.push(resolve);
-    });
-  }
-
-  release(): void {
-    this.permits++;
-    if (this.queue.length > 0) {
-      const nextResolve = this.queue.shift();
-      if (nextResolve) {
-        this.permits--;
-        nextResolve();
-      }
-    }
-  }
-
-  getAvailablePermits(): number {
-    return this.permits;
-  }
-
-  getQueueLength(): number {
-    return this.queue.length;
-  }
-}
-const pageSemaphore = new Semaphore(MAX_CONCURRENT_PAGES);
+const pageSemaphore = new Semaphore(MAX_CONCURRENT_PAGES, MAX_QUEUED_SCRAPES);
 
 const AD_SERVING_DOMAINS = [
   'doubleclick.net',
@@ -198,15 +194,6 @@ const AD_SERVING_DOMAINS = [
   'fbcdn.net',
   'amazon-adsystem.com',
 ];
-
-interface UrlModel {
-  url: string;
-  wait_after_load?: number;
-  timeout?: number;
-  headers?: { [key: string]: string };
-  check_selector?: string;
-  skip_tls_verification?: boolean;
-}
 
 let browser: Browser;
 
@@ -230,10 +217,19 @@ const initializeBrowser = async () => {
   });
 };
 
+type ContextRequest = Pick<
+  ScrapeRequest,
+  'url' | 'headers' | 'skipTlsVerification'
+>;
+
+const headerValue = (
+  headers: Record<string, string>,
+  wanted: string,
+): string | undefined =>
+  Object.entries(headers).find(([name]) => name.toLowerCase() === wanted)?.[1];
+
 const createContext = async (
-  skipTlsVerification: boolean = false,
-  userAgentOverride?: string,
-  forHealthCheck = false,
+  request: ContextRequest | null,
 ): Promise<{
   context: BrowserContext;
   securityState: ContextSecurityState;
@@ -242,7 +238,10 @@ const createContext = async (
   const securityState: ContextSecurityState = {
     blockedNavigationRequestUrl: null,
   };
-  const { port, egress } = pickEgress(forHealthCheck);
+  const { port, egress } = pickEgress(request === null);
+  const userAgentOverride = headerValue(request?.headers ?? {}, 'user-agent');
+  const targetOnlyHeaders = targetOnlyHeaderNames(request?.headers ?? {});
+  const targetSite = request && siteOf(new URL(request.url).hostname);
 
   const contextOptions: any = {
     // Headed: the page gets the real window size. Headless has no window,
@@ -257,7 +256,7 @@ const createContext = async (
     ...((egress?.timezone ?? DEFAULT_TIMEZONE) && {
       timezoneId: egress?.timezone ?? DEFAULT_TIMEZONE,
     }),
-    ignoreHTTPSErrors: skipTlsVerification,
+    ignoreHTTPSErrors: request?.skipTlsVerification ?? false,
     serviceWorkers: 'block',
   };
 
@@ -279,16 +278,16 @@ const createContext = async (
   // Intercept all requests to avoid loading ads
   await newContext.route(
     '**/*',
-    async (route: Route, request: PlaywrightRequest) => {
-      const requestUrlString = request.url();
+    async (route: Route, pageRequest: PlaywrightRequest) => {
+      const requestUrlString = pageRequest.url();
       try {
         await assertSafeTargetUrl(requestUrlString);
       } catch (error) {
         if (error instanceof InsecureConnectionError) {
-          if (request.isNavigationRequest()) {
+          if (pageRequest.isNavigationRequest()) {
             securityState.blockedNavigationRequestUrl = requestUrlString;
           }
-          console.warn(`Blocked request: ${requestUrlString}`);
+          console.warn(`Blocked request: ${loggableUrl(requestUrlString)}`);
           return route.abort('blockedbyclient');
         }
         throw error;
@@ -299,6 +298,11 @@ const createContext = async (
       if (AD_SERVING_DOMAINS.some((domain) => hostname.includes(domain))) {
         console.log(hostname);
         return route.abort();
+      }
+      if (targetOnlyHeaders.size > 0 && siteOf(hostname) !== targetSite) {
+        return route.continue({
+          headers: withoutHeaders(pageRequest.headers(), targetOnlyHeaders),
+        });
       }
       return route.continue();
     },
@@ -313,12 +317,54 @@ const shutdownBrowser = async () => {
   }
 };
 
-const isValidUrl = (urlString: string): boolean => {
+const closeContext = async (context: BrowserContext): Promise<void> => {
+  let limit: NodeJS.Timeout | undefined;
   try {
-    new URL(urlString);
-    return true;
-  } catch (_) {
-    return false;
+    await Promise.race([
+      context.close(),
+      new Promise((_, reject) => {
+        limit = setTimeout(
+          () => reject(new Error('Browser context did not close in time')),
+          CONTEXT_CLOSE_LIMIT_MS,
+        );
+      }),
+    ]);
+  } catch (error) {
+    console.error('Failed to close browser context:', loggableError(error));
+  } finally {
+    clearTimeout(limit);
+  }
+};
+
+const scrapeDeadlineMs = (request: ScrapeRequest): number =>
+  Math.min(
+    MAX_SCRAPE_DURATION_MS,
+    (hostPacer.enabled ? HOST_MAX_WAIT_MS : 0) +
+      request.timeoutMs * (request.checkSelector ? 2 : 1) +
+      request.waitAfterLoadMs +
+      CONTENT_READ_GRACE_MS,
+  );
+
+const untilAbortedOrLate = async <T>(
+  work: Promise<T>,
+  signal: AbortSignal,
+  limitMs: number,
+): Promise<T> => {
+  let stop = () => {};
+  const interruption = new Promise<never>((_, reject) => {
+    const onAbort = () => reject(signal.reason);
+    const timer = setTimeout(() => reject(new ScrapeDeadlineError()), limitMs);
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    stop = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+    };
+  });
+  try {
+    return await Promise.race([work, interruption]);
+  } finally {
+    stop();
   }
 };
 
@@ -333,7 +379,7 @@ const scrapePage = async (
 ) => {
   const waited = await hostPacer.wait(new URL(url).hostname);
   console.log(
-    `Navigating to ${url} with waitUntil: ${waitUntil} and timeout: ${timeout}ms` +
+    `Navigating to ${loggableUrl(url)} with waitUntil: ${waitUntil} and timeout: ${timeout}ms` +
       (waited > 0 ? ` (paced ${waited}ms)` : ''),
   );
   let response;
@@ -393,24 +439,20 @@ const scrapePage = async (
 };
 
 app.get('/health', async (req: Request, res: Response) => {
+  let testContext: BrowserContext | null = null;
   try {
     if (!browser) {
       await initializeBrowser();
     }
 
-    const { context: testContext } = await createContext(
-      false,
-      undefined,
-      true,
-    );
-    const testPage = await testContext.newPage();
-    await testPage.close();
-    await testContext.close();
+    ({ context: testContext } = await createContext(null));
+    await testContext.newPage();
 
     res.status(200).json({
       status: 'healthy',
       maxConcurrentPages: MAX_CONCURRENT_PAGES,
       activePages: MAX_CONCURRENT_PAGES - pageSemaphore.getAvailablePermits(),
+      queuedScrapes: pageSemaphore.getQueueLength(),
       headless: HEADLESS,
       egress: egressPool.size === 0 ? 'direct' : egressPool.status(),
     });
@@ -418,161 +460,138 @@ app.get('/health', async (req: Request, res: Response) => {
     console.error('Health check failed:', error);
     res.status(503).json({
       status: 'unhealthy',
-      error: error instanceof Error ? error.message : 'Unknown error occurred',
+      error: 'Browser is unavailable',
     });
+  } finally {
+    if (testContext) await closeContext(testContext);
   }
 });
 
+const seedCookies = async (
+  context: BrowserContext,
+  url: string,
+  cookieHeader: string,
+): Promise<void> => {
+  const domain = cookieDomainOf(new URL(url).hostname);
+  const scope = domain ? { domain, path: '/' } : { url };
+  const cookies = cookieHeader
+    .split(';')
+    .map((pair) => pair.trim())
+    .filter((pair) => pair.includes('='))
+    .map((pair) => {
+      const separator = pair.indexOf('=');
+      return {
+        name: pair.slice(0, separator).trim(),
+        value: pair.slice(separator + 1).trim(),
+        ...scope,
+      };
+    });
+  if (cookies.length === 0) return;
+  try {
+    await context.addCookies(cookies);
+  } catch {
+    console.warn('Failed to seed cookies from the Cookie header');
+  }
+};
+
+const openPage = async (
+  context: BrowserContext,
+  { url, headers }: ScrapeRequest,
+): Promise<Page> => {
+  const page = await context.newPage();
+  const cookieHeader = headerValue(headers, 'cookie');
+  if (cookieHeader) await seedCookies(context, url, cookieHeader);
+  const extraHeaders = Object.fromEntries(
+    Object.entries(headers).filter(
+      ([name]) => !['user-agent', 'cookie'].includes(name.toLowerCase()),
+    ),
+  );
+  if (Object.keys(extraHeaders).length > 0) {
+    await page.setExtraHTTPHeaders(extraHeaders);
+  }
+  return page;
+};
+
+const scrape = async (request: ScrapeRequest, signal: AbortSignal) => {
+  const { context, securityState, egress } = await createContext(request);
+  if (egress) console.log(`Egress: ${egress.name}`);
+  try {
+    return await untilAbortedOrLate(
+      openPage(context, request).then((page) =>
+        scrapePage(
+          page,
+          request.url,
+          'load',
+          request.waitAfterLoadMs,
+          request.timeoutMs,
+          request.checkSelector,
+          securityState,
+        ),
+      ),
+      signal,
+      scrapeDeadlineMs(request),
+    );
+  } finally {
+    await closeContext(context);
+  }
+};
+
+const logScrapeRequest = (request: ScrapeRequest) => {
+  const headerNames = Object.keys(request.headers).join(', ') || 'None';
+  console.log(
+    `Scrape request: ${loggableUrl(request.url)} ` +
+      `wait_after_load=${request.waitAfterLoadMs} ` +
+      `timeout=${request.timeoutMs} headers=[${headerNames}] ` +
+      `check_selector=${JSON.stringify(request.checkSelector ?? null)} ` +
+      `skip_tls_verification=${request.skipTlsVerification}`,
+  );
+};
+
+const sendScrapeError = (res: Response, error: unknown) => {
+  if (error instanceof InsecureConnectionError) {
+    return res.json({
+      content: '',
+      pageStatusCode: 403,
+      pageError: error.message,
+    });
+  }
+  console.error('Scrape error:', loggableError(error));
+  if (error instanceof ClientDisconnectedError) return;
+  if (error instanceof NoEgressError || error instanceof QueueFullError) {
+    return res.status(503).json({ error: error.message });
+  }
+  return res
+    .status(500)
+    .json({ error: 'An error occurred while fetching the page.' });
+};
+
 app.post('/scrape', async (req: Request, res: Response) => {
-  const {
-    url,
-    wait_after_load = 0,
-    timeout = 15000,
-    headers,
-    check_selector,
-    skip_tls_verification = false,
-  }: UrlModel = req.body;
+  const disconnection = new AbortController();
+  res.once('close', () => {
+    if (!res.writableFinished) {
+      disconnection.abort(new ClientDisconnectedError());
+    }
+  });
 
-  console.log(`================= Scrape Request =================`);
-  console.log(`URL: ${url}`);
-  console.log(`Wait After Load: ${wait_after_load}`);
-  console.log(`Timeout: ${timeout}`);
-  console.log(`Headers: ${headers ? JSON.stringify(headers) : 'None'}`);
-  console.log(`Check Selector: ${check_selector ? check_selector : 'None'}`);
-  console.log(`Skip TLS Verification: ${skip_tls_verification}`);
-  console.log(`==================================================`);
-
-  if (!url) {
-    return res.status(400).json({ error: 'URL is required' });
-  }
-
-  if (!isValidUrl(url)) {
-    return res.status(400).json({ error: 'Invalid URL' });
-  }
-
+  let request: ScrapeRequest;
   try {
-    await assertSafeTargetUrl(url);
+    request = parseScrapeRequest(req.body, MAX_SCRAPE_DURATION_MS);
   } catch (error) {
-    if (error instanceof InsecureConnectionError) {
-      return res.json({
-        content: '',
-        pageStatusCode: 403,
-        pageError: error.message,
-      });
-    }
-    throw error;
+    if (!(error instanceof InvalidScrapeRequestError)) throw error;
+    return res.status(400).json({ error: error.message });
   }
-
-  if (!browser) {
-    await initializeBrowser();
-  }
-
-  await pageSemaphore.acquire();
-
-  let requestContext: BrowserContext | null = null;
-  let securityState: ContextSecurityState | null = null;
-  let page: Page | null = null;
+  logScrapeRequest(request);
 
   try {
-    // Extract user-agent from request headers (case-insensitive) so it can
-    // be applied at the context level.  Playwright ignores user-agent in
-    // setExtraHTTPHeaders when the context already defines one (#2802).
-    const userAgentOverride = headers
-      ? Object.entries(headers).find(
-          ([k]) => k.toLowerCase() === 'user-agent',
-        )?.[1]
-      : undefined;
+    await assertSafeTargetUrl(request.url);
+    if (!browser) await initializeBrowser();
+    await pageSemaphore.acquire(disconnection.signal);
+  } catch (error) {
+    return sendScrapeError(res, error);
+  }
 
-    const contextBundle = await createContext(
-      skip_tls_verification,
-      userAgentOverride,
-    );
-    requestContext = contextBundle.context;
-    securityState = contextBundle.securityState;
-    if (contextBundle.egress) {
-      console.log(`Egress: ${contextBundle.egress.name}`);
-    }
-    page = await requestContext.newPage();
-
-    if (headers) {
-      // A Cookie header passed through setExtraHTTPHeaders is sent on the first
-      // request but DROPPED on any redirect hop (the browser regenerates the
-      // redirected request from its cookie jar, which is empty). Authenticated
-      // sites that 302 (e.g. to /signin when the session looks absent) then
-      // land on the login page. Seed the cookie jar instead so Chromium re-sends
-      // it on every request, including redirects — matching what a raw HTTP
-      // client does.
-      const cookieHeader = Object.entries(headers).find(
-        ([k]) => k.toLowerCase() === 'cookie',
-      )?.[1];
-      if (cookieHeader) {
-        // Scope cookies to the registrable domain (e.g. ".example.com"), not
-        // host-only. Authenticated pages often 302 across sibling subdomains
-        // (example.com -> app.example.com); a host-only cookie set for the
-        // original host would not be sent to the redirect target, leaving the
-        // request unauthenticated. The Cookie header carries no domain info, so
-        // we apply the eTLD+1 — broad enough to follow the redirect, and these
-        // are first-party cookies being returned to their own origin anyway.
-        let cookieDomain: string | undefined;
-        try {
-          const host = new URL(url).hostname;
-          const labels = host.split('.');
-          cookieDomain = labels.length > 2 ? labels.slice(-2).join('.') : host;
-        } catch {
-          cookieDomain = undefined;
-        }
-        type SeedCookie = {
-          name: string;
-          value: string;
-          url?: string;
-          domain?: string;
-          path?: string;
-        };
-        const cookies = cookieHeader
-          .split(';')
-          .map((pair) => pair.trim())
-          .filter(Boolean)
-          .map((pair): SeedCookie | null => {
-            const eq = pair.indexOf('=');
-            if (eq === -1) return null;
-            const name = pair.slice(0, eq).trim();
-            const value = pair.slice(eq + 1).trim();
-            return cookieDomain
-              ? { name, value, domain: `.${cookieDomain}`, path: '/' }
-              : { name, value, url };
-          })
-          .filter((c): c is SeedCookie => c !== null);
-        if (cookies.length > 0) {
-          try {
-            await requestContext.addCookies(cookies);
-          } catch (error) {
-            console.warn('Failed to seed cookies from Cookie header:', error);
-          }
-        }
-      }
-
-      // Remove user-agent (already applied at the context level) and cookie
-      // (now seeded into the jar) before forwarding the rest verbatim.
-      const filteredHeaders = Object.fromEntries(
-        Object.entries(headers).filter(([k]) => {
-          const lower = k.toLowerCase();
-          return lower !== 'user-agent' && lower !== 'cookie';
-        }),
-      );
-      if (Object.keys(filteredHeaders).length > 0) {
-        await page.setExtraHTTPHeaders(filteredHeaders);
-      }
-    }
-
-    const result = await scrapePage(
-      page,
-      url,
-      'load',
-      wait_after_load,
-      timeout,
-      check_selector,
-      securityState,
-    );
+  try {
+    const result = await scrape(request, disconnection.signal);
     const pageError =
       result.status !== 200 ? getError(result.status) : undefined;
 
@@ -592,27 +611,27 @@ app.post('/scrape', async (req: Request, res: Response) => {
       ...(pageError && { pageError }),
     });
   } catch (error) {
-    if (error instanceof InsecureConnectionError) {
-      return res.json({
-        content: '',
-        pageStatusCode: 403,
-        pageError: error.message,
-      });
-    }
-    if (error instanceof NoEgressError) {
-      console.error(error.message);
-      return res.status(503).json({ error: error.message });
-    }
-    console.error('Scrape error:', error);
-    res
-      .status(500)
-      .json({ error: 'An error occurred while fetching the page.' });
+    sendScrapeError(res, error);
   } finally {
-    if (page) await page.close();
-    if (requestContext) await requestContext.close();
     pageSemaphore.release();
   }
 });
+
+const isClientError = (error: unknown): error is { status: number } => {
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === 'number' && status >= 400 && status < 500;
+};
+
+app.use(
+  (error: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) return next(error);
+    if (isClientError(error)) {
+      return res.status(error.status).json({ error: 'Invalid request body' });
+    }
+    console.error('Unhandled error:', loggableError(error));
+    return res.status(500).json({ error: 'Internal server error' });
+  },
+);
 
 const start = async () => {
   if (egressPool.size === 0) {
