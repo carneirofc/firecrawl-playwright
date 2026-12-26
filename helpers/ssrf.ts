@@ -3,6 +3,17 @@ import { lookup } from 'dns/promises';
 import IPAddr from 'ipaddr.js';
 import { PrepareRequestFunction, RequestError } from 'proxy-chain';
 
+const GLOBAL_UNICAST_IPV6 = IPAddr.parseCIDR('2000::/3');
+const DOCUMENTATION_IPV6 = IPAddr.parseCIDR('3fff::/20');
+const AZURE_PLATFORM_ADDRESS = '168.63.129.16';
+
+const isPublicAddress = (address: string): boolean => {
+  const ip = IPAddr.parse(address);
+  if (ip.range() !== 'unicast') return false;
+  if (ip.kind() === 'ipv4') return ip.toString() !== AZURE_PLATFORM_ADDRESS;
+  return ip.match(GLOBAL_UNICAST_IPV6) && !ip.match(DOCUMENTATION_IPV6);
+};
+
 type Resolver = (hostname: string) => Promise<LookupAddress[]>;
 
 const defaultResolver: Resolver = (hostname) => lookup(hostname, { all: true });
@@ -34,7 +45,7 @@ export const resolvePublicAddresses = async (
   }
   if (
     addresses.length === 0 ||
-    addresses.some((a) => IPAddr.parse(a.address).range() !== 'unicast')
+    addresses.some((a) => !isPublicAddress(a.address))
   ) {
     return null;
   }
