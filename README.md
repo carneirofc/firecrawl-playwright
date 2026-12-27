@@ -1,5 +1,11 @@
 # firecrawl-playwright
 
+[![Image build](https://github.com/carneirofc/firecrawl-playwright/actions/workflows/image.yml/badge.svg?branch=main)](https://github.com/carneirofc/firecrawl-playwright/actions/workflows/image.yml)
+[![ghcr.io: firecrawl-playwright](https://img.shields.io/badge/ghcr.io-firecrawl--playwright-2496ED?logo=docker&logoColor=white)](https://github.com/carneirofc/firecrawl-playwright/pkgs/container/firecrawl-playwright)
+[![license: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](https://github.com/carneirofc/firecrawl-playwright/blob/main/LICENSE)
+![node: 22.13+](https://img.shields.io/badge/node-22.13%2B-5FA04E?logo=nodedotjs&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)
+
 A drop-in replacement for Firecrawl's `playwright-service`
 (`ghcr.io/firecrawl/playwright-service`), the headless-browser microservice
 the self-hosted Firecrawl API renders pages with (`PLAYWRIGHT_MICROSERVICE_URL`).
